@@ -1,0 +1,188 @@
+{
+  "name": "cucumber-jvm-test-provider",
+  "displayName": "Cucumber JVM Test Explorer",
+  "description": "Discover and run Cucumber-JVM scenarios from VS Code Testing using the Cucumber CLI.",
+  "version": "0.2.0",
+  "publisher": "local-demo",
+  "engines": {
+    "vscode": "^1.99.0"
+  },
+  "categories": [
+    "Testing"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/*.feature",
+    "onLanguageModelTool:cucumber-jvm-test-provider_cucumber_run",
+    "onLanguageModelTool:cucumber-jvm-test-provider_cucumber_get_results",
+    "onLanguageModelTool:cucumber-jvm-test-provider_cucumber_get_output"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languageModelTools": [
+      {
+        "name": "cucumber-jvm-test-provider_cucumber_run",
+        "toolReferenceName": "cucumber_run",
+        "displayName": "Run Cucumber-JVM tests",
+        "userDescription": "Run discovered Cucumber-JVM scenarios and report results in Test Explorer.",
+        "modelDescription": "Starts a Cucumber-JVM Test Explorer run for currently discovered scenarios in one workspace folder. With no inputs, run all discovered scenarios. Optionally select a discovered feature using its absolute or workspace-relative path, and optionally select one scenario or outline example by its source line. Returns a runId immediately; use cucumber_get_results for structured Cucumber events and cucumber_get_output for the Cucumber-JVM output channel text.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(beaker)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "featurePath": {
+              "type": "string",
+              "description": "Optional absolute or workspace-relative path to a discovered .feature file."
+            },
+            "line": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Optional discovered scenario or Scenario Outline example row line. Requires featurePath."
+            }
+          }
+        }
+      },
+      {
+        "name": "cucumber-jvm-test-provider_cucumber_get_results",
+        "toolReferenceName": "cucumber_get_results",
+        "displayName": "Get Cucumber-JVM results",
+        "userDescription": "Poll run status and retrieve every Cucumber Messages event.",
+        "modelDescription": "Returns the next batch of raw Cucumber Messages envelopes for a run, in order, together with its status. Supply the runId from cucumber_run and the cursor returned by the previous call; start with cursor 0. Continue polling until running is false and hasMore is false, so no event is missed. When no event is available, this tool waits up to waitMs (default 1000, maximum 5000) for an event or run completion. Each response returns up to 100 events and hasMore indicates whether another immediate call is needed to drain the current event backlog. Event payloads include logs and attachment bodies from Cucumber Messages.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(list-unordered)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "runId": {
+              "type": "string",
+              "description": "Run identifier returned by cucumber_run."
+            },
+            "cursor": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "description": "Sequence cursor returned by the previous poll; 0 starts from the first event."
+            },
+            "waitMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5000,
+              "default": 1000,
+              "description": "Maximum time to wait for new events when no unread event is available."
+            }
+          },
+          "required": [
+            "runId"
+          ]
+        }
+      },
+      {
+          "name": "cucumber-jvm-test-provider_cucumber_get_output",
+          "toolReferenceName": "cucumber_get_output",
+          "displayName": "Get Cucumber-JVM output",
+          "userDescription": "Read the output channel text produced by a Cucumber-JVM run.",
+          "modelDescription": "Returns output produced by this run in the Cucumber-JVM output channel, including scenario-prefixed step/log output, Java stdout and stderr, optional raw Messages, and extension diagnostics. Supply the runId from cucumber_run and the cursor returned by the previous call; start with cursor 0. Continue until running is false and hasMore is false. When no output is available, this tool waits up to waitMs (default 1000, maximum 5000). Each response returns up to 100 output chunks. Each chunk has a source field (scenario, stdout, stderr, or extension) and text.",
+          "canBeReferencedInPrompt": true,
+          "icon": "$(output)",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "runId": {
+                "type": "string",
+                "description": "Run identifier returned by cucumber_run."
+              },
+              "cursor": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "Sequence cursor returned by the previous poll; 0 starts from the first output chunk."
+              },
+              "waitMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5000,
+                "default": 1000,
+                "description": "Maximum time to wait for new output when no unread chunk is available."
+              }
+            },
+            "required": [
+              "runId"
+            ]
+          }
+        }
+    ],
+    "configuration": {
+      "title": "Cucumber JVM",
+      "properties": {
+        "cucumberJvm.java": {
+          "type": "string",
+          "default": "java",
+          "description": "Java executable used to launch Cucumber's CLI."
+        },
+        "cucumberJvm.classpath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Classpath entries: compiled glue/output directories and all required dependency JARs."
+        },
+        "cucumberJvm.features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "src/test/resources/**/*.feature"
+          ],
+          "description": "Workspace-relative feature glob patterns."
+        },
+        "cucumberJvm.glue": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Glue package names passed to the Cucumber CLI."
+        },
+        "cucumberJvm.threads": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Number of parallel Cucumber worker threads."
+        },
+        "cucumberJvm.tags": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Cucumber tag expression, such as @smoke and not @wip."
+        },
+        "cucumberJvm.cliOptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional Cucumber CLI arguments, each as a separate array item."
+        },
+        "cucumberJvm.showMessages": {
+          "type": "boolean",
+          "default": false,
+          "description": "Write every raw Cucumber Messages envelope to the Cucumber-JVM output channel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "test": "npm run compile && node --test",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "@cucumber/gherkin": "35.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "@types/vscode": "^1.99.0",
+    "typescript": "^5.8.3"
+  }
+}
