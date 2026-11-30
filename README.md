@@ -24,14 +24,16 @@ markers. Feature headers and Scenario Outline headers have runnable ranges;
 each outline's examples remain individually runnable at their corresponding
 Examples-table lines.
 
-Feature discovery updates from open editor contents, including unsaved edits.
-When a feature changes, its existing test results are immediately marked
-outdated. Rediscovery is debounced per feature by 2 seconds after the last
-change, so only that feature's test items and source ranges are rebuilt after
-typing pauses. Saving or changing a feature outside the editor also updates
-that feature; creating or deleting a feature refreshes the discovered feature
-list. If the feature is temporarily invalid Gherkin, its tests remain
-unavailable until a valid edit is parsed.
+Feature discovery follows unsaved edits. After a brief pause, the extension
+updates the positions of existing tests and marks results outdated when the
+test's effective Gherkin changes. Pure line shifts preserve test identities
+and results. If the editor contains invalid Gherkin, the feature shows the
+parse error and its tests cannot start until the source is fixed.
+
+Run and rerun resolve test positions against the saved feature files. If a
+selected feature has unsaved edits, VS Code offers to save it before starting
+Java. Scenario Outline example rows run individually. A result from an earlier
+version is marked outdated if the test changed during the run.
 
 ## Use the tools from an agent
 

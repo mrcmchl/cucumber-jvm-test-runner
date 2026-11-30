@@ -210,15 +210,17 @@ sequenceDiagram
     FS-->>Provider: Feature text
     Provider->>Parser: parseFeature(source, uri)
     Parser-->>Provider: ParsedFeature
-    Provider->>Provider: Remove stale scenarios for changed feature
-    Provider->>Controller: Create feature, scenario, and step TestItems
+    Provider->>Provider: Match scenarios by editor anchors and parsed identity
+    Provider->>Controller: Update ranges and reconcile TestItems
     Controller-->>VSCode: Update Testing view
 ```
 
-File-system and editor events mark the changed feature's prior test results
-outdated immediately, then wait 2 seconds after the last edit before rebuilding
-that feature's test items and ranges. Full refreshes run when the configuration
-or discovered feature list changes.
+Changes are debounced for 150 ms per feature. The provider applies editor
+changes to the last known source lines and then reconciles discovered tests.
+Unambiguous parsed identities handle moves that cannot be tracked through
+the edits. An identity belongs to a TestItem, while its range and execution
+selector can change as the document changes. A fingerprint of each compiled
+Cucumber test controls result invalidation.
 
 ## Test Run lifecycle
 
@@ -232,6 +234,7 @@ sequenceDiagram
     participant Stream as messages.ndjson
 
     User->>Provider: Start feature or scenario
+    Provider->>Provider: Save selected features and resolve current selectors
     Provider->>Provider: Resolve workspace, classpath, glue, tags
     Provider->>Controller: Create TestRun
     Provider->>Controller: Enqueue selected scenarios
