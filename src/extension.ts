@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
-import { matchByIdentity, parseFeature, ParsedScenario } from './gherkin';
+import { matchByIdentity, parseFeature, ParsedScenario, scenarioAtLine } from './gherkin';
 import {
   AgentRun,
   AgentRunStore,
@@ -57,6 +57,7 @@ interface RuntimeCase {
 }
 
 interface CucumberRunToolInput {
+  all?: boolean;
   featurePath?: string;
   line?: number;
 }
@@ -193,20 +194,11 @@ class CucumberTestProvider implements vscode.Disposable {
     );
     context.subscriptions.push(
       vscode.lm.registerTool<CucumberRunToolInput>('cucumber-jvm-test-provider_cucumber_run', {
-        prepareInvocation: ({ input }) => {
-          const selection = input.featurePath
-            ? ` ${input.featurePath}${input.line === undefined ? '' : `:${input.line}`}`
-            : ' all discovered scenarios';
-          return {
-            invocationMessage: 'Starting Cucumber-JVM tests',
-            confirmationMessages: {
-              title: 'Run Cucumber-JVM tests',
-              message: new vscode.MarkdownString(
-                `Run${selection}? This executes the selected tests using the configured Java classpath.`,
-              ),
-            },
-          };
-        },
+        prepareInvocation: ({ input }) => ({
+          invocationMessage: input.all === true || (input.featurePath && input.line === undefined)
+            ? 'Preparing a Cucumber-JVM bulk run'
+            : 'Running one Cucumber-JVM test',
+        }),
         invoke: (options, token) => this.invokeCucumberRun(options.input, token),
       }),
       vscode.lm.registerTool<CucumberGetResultsToolInput>(
@@ -594,14 +586,33 @@ class CucumberTestProvider implements vscode.Disposable {
   }
 
   private selectAgentScenarios(input: CucumberRunToolInput): ScenarioRecord[] {
-    if (input.line !== undefined && !Number.isInteger(input.line)) {
+    if (input.line !== undefined && (!Number.isSafeInteger(input.line) || input.line < 1)) {
       throw new Error('line must be a positive integer.');
     }
-    if (input.line !== undefined && input.line < 1) {
-      throw new Error('line must be a positive integer.');
+    if (input.all === true && (input.featurePath !== undefined || input.line !== undefined)) {
+      throw new Error('Use all by itself when requesting a suite run.');
     }
     if (!input.featurePath && input.line !== undefined) {
       throw new Error('Provide featurePath when selecting a scenario by line.');
+    }
+
+    if (input.all !== true && !input.featurePath) {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== 'file') {
+        throw new Error('Open a discovered feature and place the cursor on a scenario or Examples data row.');
+      }
+      const key = this.featureKey(editor.document.uri);
+      const feature = this.featureItems.get(key);
+      if (!feature || feature.error || this.featureSources.get(feature) !== editor.document.getText()) {
+        throw new Error('The active feature must be discovered and contain valid Gherkin.');
+      }
+      const scenarios = [...this.scenarios.values()].filter(({ uri }) => this.featureKey(uri) === key);
+      const definition = scenarioAtLine(scenarios.map((scenario) => scenario.definition), editor.selection.active.line + 1);
+      const selected = scenarios.find((scenario) => scenario.definition === definition);
+      if (!selected) {
+        throw new Error('Place the cursor on a scenario header, a scenario step, or an Examples data row, or provide featurePath and line.');
+      }
+      return [selected];
     }
 
     let candidates = [...this.scenarios.values()];
@@ -621,6 +632,9 @@ class CucumberTestProvider implements vscode.Disposable {
       }
       candidates = candidates.filter((scenario) =>
         normalizedTargets.has(this.featureKey(scenario.uri)));
+    }
+    if (input.featurePath && new Set(candidates.map(({ uri }) => this.featureKey(uri))).size > 1) {
+      throw new Error('The feature path matches multiple workspace folders. Use an absolute featurePath.');
     }
     if (input.line !== undefined) {
       candidates = candidates.filter((scenario) => scenario.line === input.line);
@@ -649,6 +663,22 @@ class CucumberTestProvider implements vscode.Disposable {
       throw new Error('Cucumber run request was cancelled before it started.');
     }
     const selected = this.selectAgentScenarios(input);
+    const roots = new Set(selected.map(({ uri }) => vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath));
+    if (roots.size !== 1 || roots.has(undefined)) {
+      throw new Error('Agent runs must be contained in one workspace folder. Select a feature in that folder.');
+    }
+    if (input.all === true || (input.featurePath && input.line === undefined)) {
+      // Confirm at execution time, including when VS Code's tool auto-approval is enabled.
+      const scope = input.all === true ? 'all discovered Cucumber tests' : 'all selected tests in this feature';
+      const choice = await vscode.window.showWarningMessage(
+        `Run ${scope} (${selected.length})?`,
+        { modal: true, detail: 'This runs the selected tests using the configured Java classpath.' },
+        'Run Tests',
+      );
+      if (choice !== 'Run Tests' || token.isCancellationRequested) {
+        return this.toolResult({ status: 'cancelled', scenarioCount: 0 });
+      }
+    }
     const runId = randomUUID();
     const agentRun = this.agentRuns.create(runId, selected.length);
     const request = new vscode.TestRunRequest(

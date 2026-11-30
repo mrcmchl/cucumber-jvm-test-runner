@@ -305,10 +305,11 @@ sequenceDiagram
     participant Poll as cucumber_get_results
     participant Output as cucumber_get_output
 
-    Agent->>Tool: featurePath and optional line
+    Agent->>Tool: Current test, explicit selector, or all: true
     Tool->>Provider: invokeCucumberRun
     Provider->>Provider: Settle discovery
     Provider->>Provider: Select matching scenarios
+    Provider->>Provider: Confirm any bulk run in VS Code
     Provider->>Store: create(runId, scenarioCount)
     Provider->>Run: Start Test Run asynchronously
     Provider-->>Agent: runId, starting status, scenarioCount

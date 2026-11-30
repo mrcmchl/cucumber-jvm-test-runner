@@ -42,11 +42,14 @@ newer). Enable **Cucumber Run**, **Cucumber Get Results**, and
 **Cucumber Get Output** in the agent's tool picker, or reference them as
 `#cucumber_run`, `#cucumber_get_results`, and `#cucumber_get_output`.
 
-- `cucumber_run` runs all discovered scenarios by default. To narrow the run,
-  provide `featurePath` (absolute or workspace-relative); optionally provide
-  `line` to select a discovered scenario or Scenario Outline example row.
-  A run must be contained in one workspace folder. The tool returns a `runId`
-  immediately and publishes the run to Test Explorer.
+- With no inputs, `cucumber_run` selects one test at the active editor cursor.
+  Put the cursor on a scenario header, a scenario step, or an Examples data
+  row. On an outline header or shared outline step, select an Examples data
+  row first. Alternatively, pass `featurePath` and `line` to select a test
+  explicitly. Use `featurePath` alone for a whole feature, or `all: true` for
+  all discovered tests. VS Code asks for confirmation before either bulk run.
+  An agent run is scoped to one workspace folder. A started run returns a
+  `runId` and appears in Test Explorer.
 - `cucumber_get_results` takes that `runId` and a `cursor` (start at `0`).
   It waits up to `waitMs` (default 1000 ms, maximum 5000 ms) when no new events
   are available, and returns up to 100 ordered Cucumber Messages envelopes.

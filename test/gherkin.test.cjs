@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { matchByIdentity, parseFeature } = require('../out/gherkin');
+const { matchByIdentity, parseFeature, scenarioAtLine } = require('../out/gherkin');
 
 test('discovers each scenario outline row and its source locations', () => {
   const source = [
@@ -142,4 +142,28 @@ test('result fingerprints include background arguments and inherited tags', () =
   }
   const shifted = parseFeature('\n' + source, 'calculator.feature').scenarios;
   assert.equal(shifted[0].fingerprint, before[0].fingerprint);
+});
+
+test('cursor selection resolves one scenario or Examples row and never expands a group', () => {
+  const { scenarios } = parseFeature([
+    'Feature: Calculator',
+    '  Background:',
+    '    Given the registers',
+    '  Scenario: Clear',
+    '    When I reset',
+    '  Scenario Outline: Add',
+    '    When I add <number>',
+    '    Examples:',
+    '      | number |',
+    '      | 1 |',
+    '      | 2 |',
+  ].join('\n'), 'calculator.feature');
+
+  for (const line of [1, 3, 6, 7, 8, 9, 12]) {
+    assert.equal(scenarioAtLine(scenarios, line), undefined, `line ${line}`);
+  }
+  assert.equal(scenarioAtLine(scenarios, 4), scenarios[0]);
+  assert.equal(scenarioAtLine(scenarios, 5), scenarios[0]);
+  assert.equal(scenarioAtLine(scenarios, 10), scenarios[1]);
+  assert.equal(scenarioAtLine(scenarios, 11), scenarios[2]);
 });

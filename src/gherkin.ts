@@ -164,6 +164,14 @@ export function parseFeature(source: string, uri: string): ParsedFeature {
   };
 }
 
+/** Resolve only a single executable test at the cursor. Shared outline steps select no row. */
+export function scenarioAtLine(scenarios: readonly ParsedScenario[], line: number): ParsedScenario | undefined {
+  const matches = scenarios.filter((scenario) => scenario.line === line
+    || (scenario.outlineLine === undefined && line > scenario.line
+      && scenario.steps.some((step) => step.line === line)));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** Reuse a previous identity only when the match is unique on both sides. */
 export function matchByIdentity(
   previous: readonly ParsedScenario[],
