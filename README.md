@@ -24,14 +24,16 @@ markers. Feature headers and Scenario Outline headers have runnable ranges;
 each outline's examples remain individually runnable at their corresponding
 Examples-table lines.
 
-Feature discovery updates from open editor contents, including unsaved edits.
-When a feature changes, its existing test results are immediately marked
-outdated. Rediscovery is debounced per feature by 2 seconds after the last
-change, so only that feature's test items and source ranges are rebuilt after
-typing pauses. Saving or changing a feature outside the editor also updates
-that feature; creating or deleting a feature refreshes the discovered feature
-list. If the feature is temporarily invalid Gherkin, its tests remain
-unavailable until a valid edit is parsed.
+Feature discovery follows unsaved edits. After a brief pause, the extension
+updates the positions of existing tests and marks results outdated when the
+test's effective Gherkin changes. Pure line shifts preserve test identities
+and results. If the editor contains invalid Gherkin, the feature shows the
+parse error and its tests cannot start until the source is fixed.
+
+Run and rerun resolve test positions against the saved feature files. If a
+selected feature has unsaved edits, VS Code offers to save it before starting
+Java. Scenario Outline example rows run individually. A result from an earlier
+version is marked outdated if the test changed during the run.
 
 ## Use the tools from an agent
 
@@ -40,11 +42,14 @@ newer). Enable **Cucumber Run**, **Cucumber Get Results**, and
 **Cucumber Get Output** in the agent's tool picker, or reference them as
 `#cucumber_run`, `#cucumber_get_results`, and `#cucumber_get_output`.
 
-- `cucumber_run` runs all discovered scenarios by default. To narrow the run,
-  provide `featurePath` (absolute or workspace-relative); optionally provide
-  `line` to select a discovered scenario or Scenario Outline example row.
-  A run must be contained in one workspace folder. The tool returns a `runId`
-  immediately and publishes the run to Test Explorer.
+- With no inputs, `cucumber_run` selects one test at the active editor cursor.
+  Put the cursor on a scenario header, a scenario step, or an Examples data
+  row. On an outline header or shared outline step, select an Examples data
+  row first. Alternatively, pass `featurePath` and `line` to select a test
+  explicitly. Use `featurePath` alone for a whole feature, or `all: true` for
+  all discovered tests. VS Code asks for confirmation before either bulk run.
+  An agent run is scoped to one workspace folder. A started run returns a
+  `runId` and appears in Test Explorer.
 - `cucumber_get_results` takes that `runId` and a `cursor` (start at `0`).
   It waits up to `waitMs` (default 1000 ms, maximum 5000 ms) when no new events
   are available, and returns up to 100 ordered Cucumber Messages envelopes.

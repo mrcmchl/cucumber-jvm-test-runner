@@ -24,12 +24,16 @@
         "toolReferenceName": "cucumber_run",
         "displayName": "Run Cucumber-JVM tests",
         "userDescription": "Run discovered Cucumber-JVM scenarios and report results in Test Explorer.",
-        "modelDescription": "Starts a Cucumber-JVM Test Explorer run for currently discovered scenarios in one workspace folder. With no inputs, run all discovered scenarios. Optionally select a discovered feature using its absolute or workspace-relative path, and optionally select one scenario or outline example by its source line. Returns a runId immediately; use cucumber_get_results for structured Cucumber events and cucumber_get_output for the Cucumber-JVM output channel text.",
+        "modelDescription": "Runs one Cucumber-JVM scenario or Examples data row at the active editor cursor by default. Use featurePath and line to select one test explicitly. Use featurePath alone for the whole feature, or all: true by itself for all discovered tests in one workspace folder. The user must confirm bulk runs in VS Code. A started run returns a runId for cucumber_get_results and cucumber_get_output.",
         "canBeReferencedInPrompt": true,
         "icon": "$(beaker)",
         "inputSchema": {
           "type": "object",
           "properties": {
+            "all": {
+              "type": "boolean",
+              "description": "Request all discovered tests in one workspace folder. Requires user confirmation and cannot be combined with featurePath or line."
+            },
             "featurePath": {
               "type": "string",
               "description": "Optional absolute or workspace-relative path to a discovered .feature file."

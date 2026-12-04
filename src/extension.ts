@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
-import { parseFeature, ParsedScenario } from './gherkin';
+import { matchByIdentity, parseFeature, ParsedScenario, scenarioAtLine } from './gherkin';
 import {
   AgentRun,
   AgentRunStore,
@@ -42,6 +42,7 @@ interface ScenarioRecord {
   line: number;
   name: string;
   outputStyleIndex: number;
+  definition: ParsedScenario;
   steps: StepRecord[];
 }
 
@@ -56,6 +57,7 @@ interface RuntimeCase {
 }
 
 interface CucumberRunToolInput {
+  all?: boolean;
   featurePath?: string;
   line?: number;
 }
@@ -76,7 +78,7 @@ const agentEventBatchSize = 100;
 const agentOutputBatchSize = 100;
 const defaultAgentPollIntervalMs = 1000;
 const maximumAgentPollIntervalMs = 5000;
-const featureEditDebounceMs = 2000;
+const featureEditDebounceMs = 150;
 
 const isRecord = (value: unknown): value is JsonRecord =>
   typeof value === 'object' && value !== null;
@@ -168,7 +170,10 @@ class CucumberTestProvider implements vscode.Disposable {
   private readonly output = vscode.window.createOutputChannel('Cucumber-JVM');
   private readonly agentRuns = new AgentRunStore();
   private readonly scenarios = new Map<string, ScenarioRecord>();
-  private readonly scenarioByName = new Map<string, ScenarioRecord[]>();
+  private readonly lineAnchors = new WeakMap<vscode.TestItem, Map<number, number>>();
+  private readonly featureSources = new WeakMap<vscode.TestItem, string>();
+  private readonly outlines = new WeakMap<vscode.TestItem, string>();
+  private readonly latestRun = new WeakMap<vscode.TestItem, symbol>();
   private readonly featureItems = new Map<string, vscode.TestItem>();
   private readonly featureRefreshTimers = new Map<string, NodeJS.Timeout>();
   private readonly pendingFeatureUris = new Map<string, vscode.Uri>();
@@ -189,20 +194,11 @@ class CucumberTestProvider implements vscode.Disposable {
     );
     context.subscriptions.push(
       vscode.lm.registerTool<CucumberRunToolInput>('cucumber-jvm-test-provider_cucumber_run', {
-        prepareInvocation: ({ input }) => {
-          const selection = input.featurePath
-            ? ` ${input.featurePath}${input.line === undefined ? '' : `:${input.line}`}`
-            : ' all discovered scenarios';
-          return {
-            invocationMessage: 'Starting Cucumber-JVM tests',
-            confirmationMessages: {
-              title: 'Run Cucumber-JVM tests',
-              message: new vscode.MarkdownString(
-                `Run${selection}? This executes the selected tests using the configured Java classpath.`,
-              ),
-            },
-          };
-        },
+        prepareInvocation: ({ input }) => ({
+          invocationMessage: input.all === true || (input.featurePath && input.line === undefined)
+            ? 'Preparing a Cucumber-JVM bulk run'
+            : 'Running one Cucumber-JVM test',
+        }),
         invoke: (options, token) => this.invokeCucumberRun(options.input, token),
       }),
       vscode.lm.registerTool<CucumberGetResultsToolInput>(
@@ -226,19 +222,35 @@ class CucumberTestProvider implements vscode.Disposable {
       watcher,
       watcher.onDidCreate(() => this.scheduleRefresh()),
       watcher.onDidChange((uri) => this.scheduleFeatureUpdate(uri)),
-      watcher.onDidDelete(() => this.scheduleRefresh()),
+      watcher.onDidDelete((uri) => {
+        this.removeFeature(this.featureKey(uri));
+        this.scheduleRefresh();
+      }),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => this.scheduleRefresh()),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration('cucumberJvm.features')) {
           this.scheduleRefresh();
         }
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
-        this.scheduleFeatureUpdate(event.document.uri);
+        if (event.contentChanges.length) {
+          this.trackFeatureEdits(event);
+          this.scheduleFeatureUpdate(event.document.uri);
+        }
+      }),
+      vscode.workspace.onDidOpenTextDocument((document) => {
+        if (this.featureItems.has(this.featureKey(document.uri))) {
+          this.scheduleFeatureUpdate(document.uri);
+        }
       }),
       vscode.workspace.onDidSaveTextDocument((document) => {
         this.scheduleFeatureUpdate(document.uri);
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
+        const feature = this.featureItems.get(this.featureKey(document.uri));
+        if (feature) {
+          this.lineAnchors.delete(feature);
+        }
         this.scheduleFeatureUpdate(document.uri);
       }),
     );
@@ -258,6 +270,7 @@ class CucumberTestProvider implements vscode.Disposable {
   }
 
   private scheduleRefresh(): void {
+    ++this.refreshGeneration;
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
     }
@@ -272,7 +285,7 @@ class CucumberTestProvider implements vscode.Disposable {
     return this.refreshTask;
   }
 
-  private async settleDiscoveryForAgentRun(): Promise<void> {
+  private async settleDiscovery(): Promise<void> {
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
@@ -298,19 +311,43 @@ class CucumberTestProvider implements vscode.Disposable {
     return process.platform === 'win32' ? filePath.toLowerCase() : filePath;
   }
 
+  private trackFeatureEdits(event: vscode.TextDocumentChangeEvent): void {
+    const feature = this.featureItems.get(this.featureKey(event.document.uri));
+    const anchors = feature && this.lineAnchors.get(feature);
+    if (!anchors) {
+      return;
+    }
+
+    // Changes in an event refer to the old document. Apply them from bottom to top.
+    const changes = [...event.contentChanges].sort((a, b) => b.rangeOffset - a.rangeOffset);
+    for (const change of changes) {
+      const start = change.range.start.line + 1;
+      const end = change.range.end.line + 1;
+      const inserted = change.text.split(/\r\n|\r|\n/).length - 1;
+      for (const [original, line] of anchors) {
+        if (line > end) {
+          anchors.set(original, line + inserted - (end - start));
+        } else if (line === start && start === end && inserted === 0) {
+          // A single-line edit can rename a scenario or edit an Examples value.
+        } else if (line === start && start === end && change.range.start.character === 0
+          && change.range.isEmpty && /[\r\n]$/.test(change.text)) {
+          anchors.set(original, line + inserted);
+        } else if (line >= start) {
+          anchors.delete(original);
+        }
+      }
+    }
+  }
+
   private scheduleFeatureUpdate(uri: vscode.Uri): void {
     if (uri.scheme !== 'file' || path.extname(uri.fsPath).toLowerCase() !== '.feature') {
       return;
     }
 
     const key = this.featureKey(uri);
-    const featureItem = this.featureItems.get(key);
     const existing = this.featureRefreshTimers.get(key);
     if (existing) {
       clearTimeout(existing);
-    } else if (featureItem) {
-      // Mark only this feature and its descendants outdated as soon as editing starts.
-      this.controller.invalidateTestResults(featureItem);
     }
     const version = (this.featureUpdateVersions.get(key) ?? 0) + 1;
     this.featureUpdateVersions.set(key, version);
@@ -344,12 +381,15 @@ class CucumberTestProvider implements vscode.Disposable {
       && (this.featureUpdateVersions.get(key) ?? 0) === version;
 
     const document = vscode.workspace.textDocuments.find(
-      (candidate) => this.featureKey(candidate.uri) === key,
+      (candidate) => candidate.uri.scheme === 'file' && this.featureKey(candidate.uri) === key,
     );
     try {
       const source = document ? document.getText() : await fs.readFile(uri.fsPath, 'utf8');
       if (!isCurrent()) {
         return;
+      }
+      if (!document) {
+        this.lineAnchors.delete(featureItem);
       }
       this.updateFeature(uri, source, featureItem);
     } catch (error) {
@@ -357,9 +397,7 @@ class CucumberTestProvider implements vscode.Disposable {
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.clearFeatureScenarios(uri, featureItem);
-      featureItem.label = `Could not read ${path.basename(uri.fsPath)}`;
-      featureItem.range = undefined;
+      this.controller.invalidateTestResults(featureItem);
       featureItem.error = message;
       featureItem.tags = [];
       this.output.appendLine(`Could not read feature ${uri.fsPath}: ${message}`);
@@ -367,24 +405,8 @@ class CucumberTestProvider implements vscode.Disposable {
   }
 
   private async refresh(): Promise<void> {
-    // Discovery resets all scenario IDs and rebuilds the controller hierarchy.
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders?.length) {
-      return;
-    }
-
+    const folders = vscode.workspace.workspaceFolders ?? [];
     const generation = ++this.refreshGeneration;
-    this.featureRefreshTimers.forEach((timer) => clearTimeout(timer));
-    this.featureRefreshTimers.clear();
-    this.pendingFeatureUris.clear();
-    this.featureItems.forEach((_, key) => {
-      this.featureUpdateVersions.set(key, (this.featureUpdateVersions.get(key) ?? 0) + 1);
-    });
-    this.controller.invalidateTestResults();
-    this.scenarios.clear();
-    this.scenarioByName.clear();
-    this.featureItems.clear();
-    this.controller.items.replace([]);
     const patterns = config<string[]>('features', ['src/test/resources/**/*.feature']);
     const found = new Map<string, vscode.Uri>();
 
@@ -397,165 +419,200 @@ class CucumberTestProvider implements vscode.Disposable {
         if (generation !== this.refreshGeneration) {
           return;
         }
-        files.forEach((uri) => found.set(uri.fsPath, uri));
+        files.forEach((uri) => found.set(this.featureKey(uri), uri));
       }
     }
 
-    for (const uri of found.values()) {
-      const root = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath
-        ?? folders[0].uri.fsPath;
-      const featureItem = this.controller.createTestItem(
-        `feature:${uri.fsPath}`,
-        path.basename(uri.fsPath),
-        uri,
-      );
-      featureItem.canResolveChildren = false;
-      featureItem.tags = [this.runnableTag];
-      this.featureItems.set(this.featureKey(uri), featureItem);
-      this.controller.items.add(featureItem);
-
-      const key = this.featureKey(uri);
-      const document = vscode.workspace.textDocuments.find(
-        (candidate) => this.featureKey(candidate.uri) === key,
-      );
-      try {
-        const source = document ? document.getText() : await fs.readFile(uri.fsPath, 'utf8');
-        if (generation !== this.refreshGeneration) {
-          return;
-        }
-        this.updateFeature(uri, source, featureItem, root);
-      } catch (error) {
-        if (generation !== this.refreshGeneration) {
-          return;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        featureItem.label = `Could not read ${path.basename(uri.fsPath)}`;
-        featureItem.range = undefined;
-        featureItem.error = message;
-        featureItem.tags = [];
-        this.output.appendLine(`Could not read feature ${uri.fsPath}: ${message}`);
+    for (const key of this.featureItems.keys()) {
+      if (!found.has(key)) {
+        this.removeFeature(key);
       }
     }
+    await Promise.all([...found].map(async ([key, uri]) => {
+      if (!this.featureItems.has(key)) {
+        const item = this.controller.createTestItem(`feature:${key}`, path.basename(uri.fsPath), uri);
+        this.featureItems.set(key, item);
+        this.controller.items.add(item);
+      }
+      await this.updateFeatureFromWorkspace(uri);
+    }));
   }
 
-  private updateFeature(
-    uri: vscode.Uri,
-    source: string,
-    featureItem: vscode.TestItem,
-    root = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath ?? uri.fsPath,
-  ): void {
-    // Replace only this feature's scenarios and preserve the rest of the tree.
-    this.clearFeatureScenarios(uri, featureItem);
-    featureItem.range = undefined;
-    try {
-      const feature = parseFeature(source, uri.fsPath);
-      featureItem.label = feature.name;
-      featureItem.range = feature.line === undefined ? undefined : lineRange(feature.line);
-      featureItem.error = undefined;
-      featureItem.tags = [this.runnableTag];
-
-      const nameCounts = new Map<string, number>();
-      const outlineItems = new Map<number, vscode.TestItem>();
-      feature.scenarios.forEach((scenario) => {
-        nameCounts.set(scenario.name, (nameCounts.get(scenario.name) ?? 0) + 1);
-      });
-      feature.scenarios.forEach((scenario) => {
-        const label = (nameCounts.get(scenario.name) ?? 0) > 1
-          ? `${scenario.name} (line ${scenario.line})`
-          : scenario.name;
-        let parent = featureItem;
-        if (scenario.outlineLine !== undefined) {
-          let outlineItem = outlineItems.get(scenario.outlineLine);
-          if (!outlineItem) {
-            outlineItem = this.controller.createTestItem(
-              `outline:${uri.fsPath}:${scenario.outlineLine}`,
-              scenario.name,
-              uri,
-            );
-            outlineItem.tags = [this.runnableTag];
-            outlineItem.range = lineRange(scenario.outlineLine);
-            featureItem.children.add(outlineItem);
-            outlineItems.set(scenario.outlineLine, outlineItem);
-          }
-          parent = outlineItem;
-        }
-        this.addScenario(root, uri, parent, scenario, label);
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      featureItem.label = `Could not parse ${path.basename(uri.fsPath)}`;
-      featureItem.error = message;
-      featureItem.tags = [];
-      this.output.appendLine(`Feature parse error in ${uri.fsPath}: ${message}`);
+  private removeFeature(key: string): void {
+    const item = this.featureItems.get(key);
+    if (!item) {
+      return;
     }
-  }
-
-  private clearFeatureScenarios(uri: vscode.Uri, featureItem: vscode.TestItem): void {
-    const key = this.featureKey(uri);
     for (const [id, scenario] of this.scenarios) {
       if (this.featureKey(scenario.uri) === key) {
         this.scenarios.delete(id);
       }
     }
-    for (const [name, scenarios] of this.scenarioByName) {
-      const remaining = scenarios.filter((scenario) => this.featureKey(scenario.uri) !== key);
-      if (remaining.length) {
-        this.scenarioByName.set(name, remaining);
-      } else {
-        this.scenarioByName.delete(name);
-      }
-    }
-    featureItem.children.replace([]);
+    this.featureItems.delete(key);
+    this.controller.items.delete(item.id);
   }
 
-  private addScenario(
-    root: string,
-    uri: vscode.Uri,
-    parentItem: vscode.TestItem,
-    scenario: ParsedScenario,
-    label: string,
-  ): void {
-    const scenarioItem = this.controller.createTestItem(
-      `scenario:${scenario.id}`,
-      label,
-      uri,
-    );
-    scenarioItem.tags = [this.runnableTag];
-    scenarioItem.range = lineRange(scenario.line);
-    parentItem.children.add(scenarioItem);
+  private updateFeature(uri: vscode.Uri, source: string, featureItem: vscode.TestItem): void {
+    try {
+      const feature = parseFeature(source, uri.fsPath);
+      const key = this.featureKey(uri);
+      const previous = [...this.scenarios.values()].filter((scenario) => this.featureKey(scenario.uri) === key);
+      const previousByDefinition = new Map(previous.map((record) => [record.definition, record]));
+      const previousDefinitions = previous.map((record) => record.definition);
+      const unchangedSource = this.featureSources.get(featureItem) === source;
+      const anchors = this.lineAnchors.get(featureItem);
+      const currentByLine = new Map(feature.scenarios.map((scenario) => [scenario.line, scenario]));
+      const anchored = new Map<ParsedScenario, ParsedScenario>();
+      for (const definition of previousDefinitions) {
+        const line = unchangedSource ? definition.line : anchors?.get(definition.line);
+        const candidate = line === undefined ? undefined : currentByLine.get(line);
+        if (candidate && (candidate.outlineLine === undefined) === (definition.outlineLine === undefined)) {
+          anchored.set(candidate, definition);
+        }
+      }
+      const matches = matchByIdentity(previousDefinitions, feature.scenarios, anchored);
+      const newChildren: vscode.TestItem[] = [];
+      const previousOutlines = new Map<string, vscode.TestItem[]>();
+      featureItem.children.forEach((item) => {
+        const outlineKey = this.outlines.get(item);
+        if (outlineKey !== undefined) {
+          const items = previousOutlines.get(outlineKey) ?? [];
+          items.push(item);
+          previousOutlines.set(outlineKey, items);
+        }
+      });
+      const nextOutlineLines = new Map<string, Set<number>>();
+      const nameCounts = new Map<string, number>();
+      for (const scenario of feature.scenarios) {
+        nameCounts.set(scenario.name, (nameCounts.get(scenario.name) ?? 0) + 1);
+        if (scenario.outlineKey !== undefined && scenario.outlineLine !== undefined) {
+          const lines = nextOutlineLines.get(scenario.outlineKey) ?? new Set<number>();
+          lines.add(scenario.outlineLine);
+          nextOutlineLines.set(scenario.outlineKey, lines);
+        }
+      }
 
-    const steps = scenario.steps.map((definition) => {
-      const stepItem = this.controller.createTestItem(
-        definition.id,
-        `${definition.keyword}${definition.name}`,
-        uri,
-      );
-      scenarioItem.children.add(stepItem);
-      return { definition };
-    });
-
-    const record = {
-      item: scenarioItem,
-      uri,
-      line: scenario.line,
-      name: scenario.name,
-      outputStyleIndex: this.scenarios.size % 4,
-      steps,
-    };
-    this.scenarios.set(scenarioItem.id, record);
-    const key = `${normalizedUri(root, uri.fsPath)}|${record.name}`;
-    this.scenarioByName.set(key, [...(this.scenarioByName.get(key) ?? []), record]);
+      const nextOutlines = new Map<number, { item: vscode.TestItem; children: vscode.TestItem[] }>();
+      const changedItems: vscode.TestItem[] = [];
+      const usedOutlines = new Set<vscode.TestItem>();
+      const relocate = (item: vscode.TestItem, label: string, line: number | undefined): void => {
+        item.label = label;
+        item.range = line === undefined ? undefined : lineRange(line);
+        item.tags = [this.runnableTag];
+      };
+      relocate(featureItem, feature.name, feature.line);
+      featureItem.error = undefined;
+      for (const old of previous) {
+        this.scenarios.delete(old.item.id);
+      }
+      for (const scenario of feature.scenarios) {
+        const oldDefinition = matches.get(scenario);
+        const old = oldDefinition && previousByDefinition.get(oldDefinition);
+        let outline: { item: vscode.TestItem; children: vscode.TestItem[] } | undefined;
+        if (scenario.outlineLine !== undefined && scenario.outlineKey !== undefined) {
+          const outlineKey = scenario.outlineKey;
+          outline = nextOutlines.get(scenario.outlineLine);
+          if (!outline) {
+            const candidates = previousOutlines.get(outlineKey);
+            const anchoredOutline = old?.item.parent;
+            const oldLine = oldDefinition?.outlineLine;
+            const sameOutlineLine = oldLine !== undefined
+              && (unchangedSource ? oldLine : anchors?.get(oldLine)) === scenario.outlineLine;
+            const existing = sameOutlineLine && anchoredOutline
+              ? anchoredOutline
+              : candidates?.length === 1 && nextOutlineLines.get(outlineKey)?.size === 1
+                ? candidates[0]
+                : undefined;
+            const item = existing && !usedOutlines.has(existing)
+              ? existing
+              : this.controller.createTestItem(randomUUID(), scenario.name, uri);
+            usedOutlines.add(item);
+            this.outlines.set(item, outlineKey);
+            relocate(item, scenario.outlineName ?? scenario.name, scenario.outlineLine);
+            outline = { item, children: [] };
+            nextOutlines.set(scenario.outlineLine, outline);
+            newChildren.push(item);
+          }
+        }
+        const parent = outline?.item ?? featureItem;
+        const sameParent = old?.item.parent === parent;
+        const item = (sameParent && old?.item) || this.controller.createTestItem(randomUUID(), scenario.name, uri);
+        const label = (nameCounts.get(scenario.name) ?? 0) > 1
+          ? `${scenario.name} (line ${scenario.line})`
+          : scenario.name;
+        relocate(item, label, scenario.line);
+        const changed = oldDefinition?.fingerprint !== scenario.fingerprint;
+        const steps = scenario.steps.map((definition) => ({ definition }));
+        if (!sameParent || changed || old?.steps.some(({ definition }, index) =>
+          definition.keyword !== steps[index]?.definition.keyword)) {
+          item.children.replace(steps.map(({ definition }, index) =>
+            this.controller.createTestItem(`${item.id}:step:${index}`, `${definition.keyword}${definition.name}`, uri)));
+        }
+        this.scenarios.set(item.id, {
+          item, uri, line: scenario.line, name: scenario.name, definition: scenario,
+          outputStyleIndex: old?.outputStyleIndex ?? this.scenarios.size % 4,
+          steps,
+        });
+        (outline?.children ?? newChildren).push(item);
+        if (sameParent && changed) {
+          changedItems.push(item);
+        }
+      }
+      for (const { item, children } of nextOutlines.values()) {
+        item.children.replace(children);
+      }
+      featureItem.children.replace(newChildren);
+      this.featureSources.set(featureItem, source);
+      const lines = new Map<number, number>();
+      for (const scenario of feature.scenarios) {
+        lines.set(scenario.line, scenario.line);
+        if (scenario.outlineLine !== undefined) {
+          lines.set(scenario.outlineLine, scenario.outlineLine);
+        }
+      }
+      this.lineAnchors.set(featureItem, lines);
+      // Group status is computed from the leaves, so invalidate only changed leaf results.
+      if (changedItems.length) {
+        this.controller.invalidateTestResults(changedItems);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      featureItem.error = message;
+      featureItem.tags = [];
+      this.lineAnchors.delete(featureItem);
+      this.controller.invalidateTestResults(featureItem);
+      this.output.appendLine(`Feature parse error in ${uri.fsPath}: ${message}`);
+    }
   }
 
   private selectAgentScenarios(input: CucumberRunToolInput): ScenarioRecord[] {
-    if (input.line !== undefined && !Number.isInteger(input.line)) {
+    if (input.line !== undefined && (!Number.isSafeInteger(input.line) || input.line < 1)) {
       throw new Error('line must be a positive integer.');
     }
-    if (input.line !== undefined && input.line < 1) {
-      throw new Error('line must be a positive integer.');
+    if (input.all === true && (input.featurePath !== undefined || input.line !== undefined)) {
+      throw new Error('Use all by itself when requesting a suite run.');
     }
     if (!input.featurePath && input.line !== undefined) {
       throw new Error('Provide featurePath when selecting a scenario by line.');
+    }
+
+    if (input.all !== true && !input.featurePath) {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== 'file') {
+        throw new Error('Open a discovered feature and place the cursor on a scenario or Examples data row.');
+      }
+      const key = this.featureKey(editor.document.uri);
+      const feature = this.featureItems.get(key);
+      if (!feature || feature.error || this.featureSources.get(feature) !== editor.document.getText()) {
+        throw new Error('The active feature must be discovered and contain valid Gherkin.');
+      }
+      const scenarios = [...this.scenarios.values()].filter(({ uri }) => this.featureKey(uri) === key);
+      const definition = scenarioAtLine(scenarios.map((scenario) => scenario.definition), editor.selection.active.line + 1);
+      const selected = scenarios.find((scenario) => scenario.definition === definition);
+      if (!selected) {
+        throw new Error('Place the cursor on a scenario header, a scenario step, or an Examples data row, or provide featurePath and line.');
+      }
+      return [selected];
     }
 
     let candidates = [...this.scenarios.values()];
@@ -575,6 +632,9 @@ class CucumberTestProvider implements vscode.Disposable {
       }
       candidates = candidates.filter((scenario) =>
         normalizedTargets.has(this.featureKey(scenario.uri)));
+    }
+    if (input.featurePath && new Set(candidates.map(({ uri }) => this.featureKey(uri))).size > 1) {
+      throw new Error('The feature path matches multiple workspace folders. Use an absolute featurePath.');
     }
     if (input.line !== undefined) {
       candidates = candidates.filter((scenario) => scenario.line === input.line);
@@ -598,11 +658,27 @@ class CucumberTestProvider implements vscode.Disposable {
     if (token.isCancellationRequested) {
       throw new Error('Cucumber run request was cancelled before it started.');
     }
-    await this.settleDiscoveryForAgentRun();
+    await this.settleDiscovery();
     if (token.isCancellationRequested) {
       throw new Error('Cucumber run request was cancelled before it started.');
     }
     const selected = this.selectAgentScenarios(input);
+    const roots = new Set(selected.map(({ uri }) => vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath));
+    if (roots.size !== 1 || roots.has(undefined)) {
+      throw new Error('Agent runs must be contained in one workspace folder. Select a feature in that folder.');
+    }
+    if (input.all === true || (input.featurePath && input.line === undefined)) {
+      // Confirm at execution time, including when VS Code's tool auto-approval is enabled.
+      const scope = input.all === true ? 'all discovered Cucumber tests' : 'all selected tests in this feature';
+      const choice = await vscode.window.showWarningMessage(
+        `Run ${scope} (${selected.length})?`,
+        { modal: true, detail: 'This runs the selected tests using the configured Java classpath.' },
+        'Run Tests',
+      );
+      if (choice !== 'Run Tests' || token.isCancellationRequested) {
+        return this.toolResult({ status: 'cancelled', scenarioCount: 0 });
+      }
+    }
     const runId = randomUUID();
     const agentRun = this.agentRuns.create(runId, selected.length);
     const request = new vscode.TestRunRequest(
@@ -738,10 +814,13 @@ class CucumberTestProvider implements vscode.Disposable {
         selected.set(item.id, scenario);
         return;
       }
-      item.children.forEach(visit);
+      const liveItem = item.uri && this.featureItems.get(this.featureKey(item.uri));
+      if (liveItem === item || (item.parent === liveItem && liveItem?.children.get(item.id) === item)) {
+        item.children.forEach(visit);
+      }
     };
 
-    if (request.include?.length) {
+    if (request.include) {
       request.include.forEach(visit);
     } else {
       this.controller.items.forEach(visit);
@@ -761,7 +840,6 @@ class CucumberTestProvider implements vscode.Disposable {
     selected.forEach((scenario) => {
       run.failed(scenario.item, new vscode.TestMessage(testMessage));
     });
-    run.end();
     if (agentRun) {
       this.agentRuns.update(agentRun, 'failed', agentError);
     }
@@ -772,7 +850,159 @@ class CucumberTestProvider implements vscode.Disposable {
     token: vscode.CancellationToken,
     agentRun?: AgentRun,
   ): Promise<void> {
-    // Test Run lifecycle: validate -> start Java -> stream Messages -> finalize.
+    try {
+      await this.settleDiscovery();
+      const selectedBeforeSave = this.selectedScenarios(request);
+      if (!selectedBeforeSave.length) {
+        throw new Error('The selected tests could not be resolved. Select a current test in the Test Explorer.');
+      }
+
+      const uris = new Map(selectedBeforeSave.map(({ uri }) => [this.featureKey(uri), uri]));
+      const dirty = vscode.workspace.textDocuments.filter((document) =>
+        document.uri.scheme === 'file' && document.isDirty && uris.has(this.featureKey(document.uri)));
+      if (dirty.length) {
+        const answer = await vscode.window.showWarningMessage(
+          'Save the selected feature files before running Cucumber tests?',
+          { modal: true },
+          'Save and Run',
+        );
+        if (answer !== 'Save and Run' || token.isCancellationRequested) {
+          if (agentRun) {
+            this.agentRuns.update(agentRun, 'cancelled');
+          }
+          return;
+        }
+        for (const document of dirty) {
+          if (!await document.save()) {
+            throw new Error(`Could not save ${document.uri.fsPath}.`);
+          }
+        }
+      }
+
+      const savedSources = new Map<string, string>();
+      await Promise.all([...uris].map(async ([key, uri]) => {
+        const source = await fs.readFile(uri.fsPath, 'utf8');
+        const feature = this.featureItems.get(key);
+        const open = vscode.workspace.textDocuments.find((document) =>
+          document.uri.scheme === 'file' && this.featureKey(document.uri) === key);
+        if (!feature || open?.isDirty || (open && open.getText() !== source.replace(/^\uFEFF/, ''))) {
+          throw new Error(`Feature changed while preparing the run: ${uri.fsPath}.`);
+        }
+        if (!open) {
+          this.lineAnchors.delete(feature);
+        }
+        this.updateFeature(uri, open?.getText() ?? source, feature);
+        if (feature.error) {
+          throw new Error(`Fix the Gherkin parse error in ${uri.fsPath} before running tests.`);
+        }
+        savedSources.set(key, source);
+      }));
+
+      const selected = this.selectedScenarios(request);
+      if (selected.length !== selectedBeforeSave.length
+        || selected.some(({ item, uri }) =>
+          !savedSources.has(this.featureKey(uri)) || !selectedBeforeSave.some((old) => old.item === item))) {
+        throw new Error('The selected tests changed while preparing the run. Select the current tests and retry.');
+      }
+      if (token.isCancellationRequested) {
+        if (agentRun) {
+          this.agentRuns.update(agentRun, 'cancelled');
+        }
+        return;
+      }
+
+      const byRoot = new Map<vscode.WorkspaceFolder, ScenarioRecord[]>();
+      for (const scenario of selected) {
+        const folder = vscode.workspace.getWorkspaceFolder(scenario.uri);
+        if (!folder) {
+          throw new Error(`No workspace folder owns ${scenario.uri.fsPath}.`);
+        }
+        const group = byRoot.get(folder) ?? [];
+        group.push(scenario);
+        byRoot.set(folder, group);
+      }
+      if (agentRun && byRoot.size > 1) {
+        throw new Error('Run scenarios from one workspace folder per agent run.');
+      }
+      await Promise.all([...byRoot].map(([folder, scenarios]) =>
+        this.runSelected(request, token, folder, scenarios, savedSources, agentRun)));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`Could not run Cucumber: ${message}`);
+      void vscode.window.showErrorMessage(`Cucumber-JVM: ${message}`);
+      if (agentRun) {
+        this.agentRuns.update(agentRun, 'failed', message);
+      }
+    }
+  }
+
+  private async runSelected(
+    request: vscode.TestRunRequest,
+    token: vscode.CancellationToken,
+    folder: vscode.WorkspaceFolder,
+    selected: ScenarioRecord[],
+    savedSources: ReadonlyMap<string, string>,
+    agentRun?: AgentRun,
+  ): Promise<void> {
+    const run = this.controller.createTestRun(request);
+    const runSequence = Symbol();
+    for (const scenario of selected) {
+      this.latestRun.set(scenario.item, runSequence);
+    }
+    try {
+      if (agentRun) {
+        this.agentRuns.update(agentRun, 'running');
+      }
+      for (const scenario of selected) {
+        run.enqueued(scenario.item);
+      }
+
+      const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'cucumber-jvm-'));
+      try {
+        await this.executeJava(run, token, folder, selected, {
+          temporaryDirectory, savedSources, runSequence, agentRun,
+        });
+      } finally {
+        await fs.rm(temporaryDirectory, { recursive: true, force: true });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      for (const scenario of selected) {
+        if (this.latestRun.get(scenario.item) === runSequence) {
+          run.errored(scenario.item, new vscode.TestMessage(message));
+        }
+      }
+      throw error;
+    } finally {
+      run.end();
+      await this.settleDiscovery();
+      const stale = selected.filter((scenario) => {
+        const current = this.scenarios.get(scenario.item.id);
+        return current && this.latestRun.get(scenario.item) === runSequence
+          && (current.definition.fingerprint !== scenario.definition.fingerprint
+            || !!this.featureItems.get(this.featureKey(scenario.uri))?.error);
+      });
+      if (stale.length) {
+        this.controller.invalidateTestResults(stale.map(({ item }) => item));
+      }
+    }
+  }
+
+  private async executeJava(
+    run: vscode.TestRun,
+    token: vscode.CancellationToken,
+    folder: vscode.WorkspaceFolder,
+    selected: ScenarioRecord[],
+    execution: {
+      temporaryDirectory: string;
+      savedSources: ReadonlyMap<string, string>;
+      runSequence: symbol;
+      agentRun?: AgentRun;
+    },
+  ): Promise<void> {
+    const { temporaryDirectory, savedSources, runSequence, agentRun } = execution;
+    const root = folder.uri.fsPath;
+    const settings = vscode.workspace.getConfiguration('cucumberJvm', folder.uri);
     const appendRunOutput = (
       text: string,
       source: 'scenario' | 'stdout' | 'stderr' | 'extension',
@@ -782,52 +1012,7 @@ class CucumberTestProvider implements vscode.Disposable {
         this.agentRuns.appendOutput(agentRun, source, text);
       }
     };
-    const run = this.controller.createTestRun(request);
-    const selected = this.selectedScenarios(request);
-    if (!selected.length) {
-      run.end();
-      if (agentRun) {
-        this.agentRuns.update(agentRun, 'completed');
-      }
-      return;
-    }
-    if (agentRun) {
-      this.agentRuns.update(agentRun, 'running');
-    }
-
-    for (const scenario of selected) {
-      run.enqueued(scenario.item);
-    }
-
-    const workspaceRoots = new Set(
-      selected.map((scenario) =>
-        vscode.workspace.getWorkspaceFolder(scenario.uri)?.uri.fsPath
-          ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-          ?? ''),
-    );
-    if (workspaceRoots.size > 1) {
-      this.failBeforeStart(
-        run,
-        selected,
-        'Run scenarios from one workspace folder at a time.',
-        agentRun,
-      );
-      return;
-    }
-
-    const root = [...workspaceRoots][0]
-      || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!root) {
-      this.failBeforeStart(
-        run,
-        selected,
-        'Open a workspace folder to run Cucumber.',
-        agentRun,
-      );
-      return;
-    }
-
-    const classpath = config<string[]>('classpath', [])
+    const classpath = settings.get<string[]>('classpath', [])
       .filter((entry) => entry.trim().length > 0)
       .map((entry) => absolutePath(root, entry));
     if (!classpath.length) {
@@ -843,7 +1028,7 @@ class CucumberTestProvider implements vscode.Disposable {
       );
       return;
     }
-    const glue = config<string[]>('glue', []);
+    const glue = settings.get<string[]>('glue', []);
     if (!glue.length) {
       this.failBeforeStart(
         run,
@@ -858,12 +1043,11 @@ class CucumberTestProvider implements vscode.Disposable {
       return;
     }
 
-    const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'cucumber-jvm-'));
     const messagesPath = path.join(temporaryDirectory, 'messages.ndjson');
-    const java = config<string>('java', 'java');
-    const threads = Math.max(1, config<number>('threads', 1));
-    const tags = config<string>('tags', '').trim();
-    const cliOptions = config<string[]>('cliOptions', []);
+    const java = settings.get<string>('java', 'java');
+    const threads = Math.max(1, settings.get<number>('threads', 1));
+    const tags = settings.get<string>('tags', '').trim();
+    const cliOptions = settings.get<string[]>('cliOptions', []);
     const featureArgs = selected.map((scenario) => `${scenario.uri.fsPath}:${scenario.line}`);
     const args = [
       '-cp',
@@ -879,6 +1063,19 @@ class CucumberTestProvider implements vscode.Disposable {
       ...featureArgs,
     ];
 
+    for (const uri of new Set(selected.map((scenario) => scenario.uri.fsPath))) {
+      const key = this.featureKey(vscode.Uri.file(uri));
+      if (await fs.readFile(uri, 'utf8') !== savedSources.get(key)) {
+        throw new Error(`Feature changed before Java started: ${uri}.`);
+      }
+    }
+    if (token.isCancellationRequested) {
+      selected.forEach(({ item }) => run.skipped(item));
+      if (agentRun) {
+        this.agentRuns.update(agentRun, 'cancelled');
+      }
+      return;
+    }
     appendRunOutput(`Running ${selected.length} scenario(s) with ${threads} thread(s).\n`, 'extension');
     const child = spawn(java, args, { cwd: root, windowsHide: true });
     if (agentRun) {
@@ -888,13 +1085,16 @@ class CucumberTestProvider implements vscode.Disposable {
     let messageBuffer = '';
     let messageOffset = 0;
     let readInProgress = false;
+    const selectedByLocation = new Map(selected.map((scenario) =>
+      [`${this.featureKey(scenario.uri)}:${scenario.line}`, scenario]));
+    const changedRunnerSources = new Set<string>();
     const astLinesByUri = new Map<string, Map<string, number>>();
     const pickleById = new Map<string, ScenarioRecord>();
     const testCaseById = new Map<string, RuntimeCase>();
     const startedById = new Map<string, RuntimeCase>();
     const startedItems = new Set<string>();
     const completedItems = new Set<string>();
-    const rawEventLogging = config<boolean>('showMessages', false);
+    const rawEventLogging = settings.get<boolean>('showMessages', false);
     const attachmentTasks: Promise<void>[] = [];
     const prettyHeadersWritten = new Set<string>();
     const activeTheme = vscode.window.activeColorTheme.kind;
@@ -917,13 +1117,9 @@ class CucumberTestProvider implements vscode.Disposable {
         .reverse()
         .map((id) => lines?.get(id))
         .find((candidate): candidate is number => candidate !== undefined);
-      if (line !== undefined) {
-        return selected.find((scenario) =>
-          normalizedUri(root, scenario.uri.fsPath) === normalized && scenario.line === line);
-      }
-      const name = asString(pickle.name);
-      const candidates = this.scenarioByName.get(`${normalized}|${name}`);
-      return candidates?.find((scenario) => selected.some((item) => item.item.id === scenario.item.id));
+      return line === undefined || changedRunnerSources.has(normalized)
+        ? undefined
+        : selectedByLocation.get(`${normalized}:${line}`);
     };
 
     const appendForScenario = (
@@ -1017,7 +1213,19 @@ class CucumberTestProvider implements vscode.Disposable {
         appendRunOutput(`[Cucumber message] ${JSON.stringify(envelope)}\n`, 'extension');
       }
 
-      if (type === 'gherkinDocument') {
+      if (type === 'source') {
+        const uri = asString(message.uri);
+        const data = asString(message.data);
+        if (uri && data !== undefined) {
+          const key = normalizedUri(root, uri);
+          const normalize = (source: string): string => source.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+          const expected = savedSources.get(key);
+          if (expected !== undefined && normalize(data) !== normalize(expected)) {
+            changedRunnerSources.add(key);
+            appendRunOutput(`Cucumber read a different version of ${uri}; its results cannot be mapped.\n`, 'extension');
+          }
+        }
+      } else if (type === 'gherkinDocument') {
         const uri = asString(message.uri);
         if (uri && message.feature) {
           const locations = new Map<string, number>();
@@ -1066,7 +1274,7 @@ class CucumberTestProvider implements vscode.Disposable {
         const testCase = testCaseId ? testCaseById.get(testCaseId) : undefined;
         if (id && testCase) {
           startedById.set(id, testCase);
-          if (!startedItems.has(testCase.item.id)) {
+          if (!startedItems.has(testCase.item.id) && this.latestRun.get(testCase.item) === runSequence) {
             run.started(testCase.item);
             startedItems.add(testCase.item.id);
           }
@@ -1131,6 +1339,10 @@ class CucumberTestProvider implements vscode.Disposable {
             `FINISH ${testCase.status} (${duration.toFixed(1)} ms)\n`,
             `  Result: ${testCase.status} (${duration.toFixed(1)} ms)\n`,
           );
+          if (this.latestRun.get(testCase.item) !== runSequence) {
+            completedItems.add(testCase.item.id);
+            return;
+          }
           if (status === 'passed') {
             run.passed(testCase.item, duration);
           } else if (status === 'skipped') {
@@ -1224,7 +1436,7 @@ class CucumberTestProvider implements vscode.Disposable {
       exitCode = null;
       const detail = error instanceof Error ? error.message : String(error);
       selected.forEach((scenario) => {
-        if (!completedItems.has(scenario.item.id)) {
+        if (this.latestRun.get(scenario.item) === runSequence && !completedItems.has(scenario.item.id)) {
           run.failed(scenario.item, new vscode.TestMessage(`Could not start Java: ${detail}`));
           completedItems.add(scenario.item.id);
         }
@@ -1249,18 +1461,20 @@ class CucumberTestProvider implements vscode.Disposable {
 
     if (token.isCancellationRequested) {
       for (const scenario of selected) {
-        if (!completedItems.has(scenario.item.id)) {
+        if (this.latestRun.get(scenario.item) === runSequence && !completedItems.has(scenario.item.id)) {
           run.skipped(scenario.item);
           completedItems.add(scenario.item.id);
         }
       }
     } else {
       for (const scenario of selected) {
-        if (!completedItems.has(scenario.item.id)) {
+        if (this.latestRun.get(scenario.item) === runSequence && !completedItems.has(scenario.item.id)) {
           const message = exitCode === 0
             ? 'Cucumber did not report a result for this scenario.'
             : `Cucumber CLI exited with code ${String(exitCode)}. See Cucumber-JVM output for details.`;
-          if (exitCode === 0 && tags) {
+          if (changedRunnerSources.has(this.featureKey(scenario.uri))) {
+            run.errored(scenario.item, new vscode.TestMessage('Cucumber read a different version of this feature.'));
+          } else if (exitCode === 0 && tags) {
             run.skipped(scenario.item);
           } else {
             run.failed(scenario.item, new vscode.TestMessage(message));
@@ -1270,14 +1484,12 @@ class CucumberTestProvider implements vscode.Disposable {
       }
     }
 
-    run.end();
     if (agentRun && agentRun.status !== 'failed') {
       this.agentRuns.update(
         agentRun,
         token.isCancellationRequested ? 'cancelled' : 'completed',
       );
     }
-    await fs.rm(temporaryDirectory, { recursive: true, force: true });
   }
 }
 
